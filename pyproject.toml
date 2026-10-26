@@ -3,9 +3,11 @@ name = "pdf-background-remover"
 version = "0.1.0"
 requires-python = ">=3.14"
 dependencies = [
+    "numpy>=2.5.4",
     "pikepdf>=10.17.0",
     "pymupdf>=2.0",
     "pyobjc-framework-cocoa>=12.2.2 ; sys_platform == 'darwin'",
+    "pyobjc-framework-vision>=12.2.2 ; sys_platform == 'darwin'",
     "pyside6>=6.12.0",
 ]
 
