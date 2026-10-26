@@ -299,3 +299,35 @@ def test_inherited_resources_preview(tmp_path):
     pix = render(doc.preview_bytes(0, Rules()))
     assert is_white(pixel(pix, 10, 10))
     assert W == 400 and H == 300
+
+
+# ---- drop shadows ---------------------------------------------------
+
+VECTOR = Path(__file__).parent.parent / "sample" / "vector.pdf"
+
+
+def test_drop_shadow_images_go_with_their_fill():
+    doc = Document(VECTOR)
+    shapes = doc.analyse(0).shapes
+    shadows = [s for s in shapes if s.kind == "image"]
+    assert len(shadows) == 6 and all(s.shadow_of is not None for s in shadows)
+    removed = doc.plan(0, Rules()).removed
+    # Every shadow follows its note; the near-white note (kept by default)
+    # keeps its shadow.
+    assert all((s.id in removed) == (s.shadow_of in removed) for s in shadows)
+    assert sum(s.id in removed for s in shadows) == 5
+    # Keeping a note by hand keeps its shadow too; a shadow can be kept alone.
+    note = shadows[0].shadow_of
+    assert shadows[0].id not in doc.plan(0, Rules(), {(0, note): False}).removed
+    assert shadows[1].id not in doc.plan(0, Rules(), {(0, shadows[1].id): False}).removed
+
+
+def test_drop_shadow_page_ends_white_around_notes(tmp_path):
+    doc = Document(VECTOR)
+    out = doc.save(tmp_path / "v.pdf", Rules())
+    page = pymupdf.open(out)[0]
+    pix = page.get_pixmap(dpi=72, alpha=False)
+    # Just below the first note, where its shadow was.
+    note = pymupdf.open(VECTOR)[0].get_drawings()[2]["rect"]
+    x, y = int((note.x0 + note.x1) / 2), int(note.y1 + 2)
+    assert min(pix.pixel(x, y)) > 245

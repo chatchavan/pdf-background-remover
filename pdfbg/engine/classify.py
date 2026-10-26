@@ -40,6 +40,9 @@ class Shape:
 
     item: Item
     under_content: bool
+    # An image drawn just before a fill of nearly the same box: the fill's
+    # drop shadow, removed together with that fill.
+    shadow_of: int | None = None
 
     @property
     def id(self) -> int:
@@ -99,7 +102,32 @@ def find_shapes(items: list[Item], page: Box) -> list[Shape]:
             # is content of that background, even with text running over it.
             on_top = False
         shapes.append(Shape(it, on_top))
+    _link_shadows(shapes)
     return shapes
+
+
+# A shadow image and its fill: boxes overlapping this much (intersection
+# over union), drawn at most this many items apart.
+SHADOW_MIN_IOU = 0.8
+SHADOW_MAX_GAP = 5
+
+
+def _link_shadows(shapes: list[Shape]) -> None:
+    for i, s in enumerate(shapes):
+        if s.kind != "image":
+            continue
+        for later in shapes[i + 1 :]:
+            if later.id - s.id > SHADOW_MAX_GAP:
+                break
+            if later.kind == "fill" and _iou(s.item.bbox, later.item.bbox) >= SHADOW_MIN_IOU:
+                s.shadow_of = later.id
+                break
+
+
+def _iou(a: Box, b: Box) -> float:
+    inter = a.overlap_area(b) if a.y1 > b.y0 and b.y1 > a.y0 else 0.0
+    union = a.area + b.area - inter
+    return inter / union if union > 0 else 0.0
 
 
 def _has_content_on_top(shape: Item, grid: _Grid) -> bool:
@@ -146,7 +174,11 @@ def rule_removes(shape: Shape, rules: Rules) -> bool:
 
 def removed_ids(shapes: list[Shape], rules: Rules, overrides: dict[int, bool] | None = None) -> set[int]:
     overrides = overrides or {}
-    return {s.id for s in shapes if overrides.get(s.id, rule_removes(s, rules))}
+    removed = {s.id for s in shapes if overrides.get(s.id, rule_removes(s, rules))}
+    for s in shapes:
+        if s.shadow_of in removed and s.id not in overrides:
+            removed.add(s.id)
+    return removed
 
 
 def text_to_darken(items: list[Item], shapes: list[Shape], removed: set[int], rules: Rules) -> set[int]:
