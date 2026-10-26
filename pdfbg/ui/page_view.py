@@ -1,4 +1,7 @@
-"""A zoomable page image with clickable shape overlays."""
+"""A zoomable page image with clickable shape overlays.
+
+An overlay's key is a shape id (int) or, for a region inside a raster
+image, a tuple (image item id, region index)."""
 
 from __future__ import annotations
 
@@ -22,16 +25,26 @@ class ShapeState(Enum):
     REMOVED_BY_RULE = "removed by rule"
     REMOVED_BY_HAND = "removed by hand"
     KEPT_BY_HAND = "kept by hand"
+    CLEANED_BY_RULE = "cleaned by rule"
+    CLEANED_BY_HAND = "cleaned by hand"
 
 
 RED = QColor(220, 40, 40)
 GREEN = QColor(30, 150, 60)
+BLUE = QColor(30, 100, 230)
+MARKED = {
+    ShapeState.REMOVED_BY_RULE: (RED, Qt.PenStyle.DashLine),
+    ShapeState.REMOVED_BY_HAND: (RED, Qt.PenStyle.SolidLine),
+    ShapeState.CLEANED_BY_RULE: (BLUE, Qt.PenStyle.DashLine),
+    ShapeState.CLEANED_BY_HAND: (BLUE, Qt.PenStyle.SolidLine),
+}
 
 
 class ShapeOverlay(QGraphicsPathItem):
-    def __init__(self, index: int, path: QPainterPath, tooltip: str) -> None:
+    def __init__(self, key, order: int, path: QPainterPath, tooltip: str) -> None:
         super().__init__(path)
-        self.index = index
+        self.key = key
+        self.order = order  # drawing order: later overlays are on top
         self.state = ShapeState.KEPT
         self._hover = False
         self._outlines = True
@@ -56,9 +69,10 @@ class ShapeOverlay(QGraphicsPathItem):
         pen = QPen(Qt.PenStyle.NoPen)
         brush = QBrush(Qt.BrushStyle.NoBrush)
         visible = self._outlines or self._hover
-        if self.state in (ShapeState.REMOVED_BY_RULE, ShapeState.REMOVED_BY_HAND) and visible:
-            pen = QPen(RED, 1.5, Qt.PenStyle.DashLine if self.state is ShapeState.REMOVED_BY_RULE else Qt.PenStyle.SolidLine)
-            brush = QBrush(QColor(RED.red(), RED.green(), RED.blue(), 40), Qt.BrushStyle.BDiagPattern)
+        if self.state in MARKED and visible:
+            colour, style = MARKED[self.state]
+            pen = QPen(colour, 1.5, style)
+            brush = QBrush(QColor(colour.red(), colour.green(), colour.blue(), 40), Qt.BrushStyle.BDiagPattern)
         elif self.state is ShapeState.KEPT_BY_HAND and visible:
             pen = QPen(GREEN, 1.5, Qt.PenStyle.DashLine)
         elif self._hover:
@@ -74,7 +88,7 @@ class PageView(QGraphicsView):
     """Shows one rendered page. Coordinates in the scene are PDF points, so
     overlays stay put when the page is re-rendered at another resolution."""
 
-    shape_clicked = Signal(int)
+    shape_clicked = Signal(object)  # overlay key
     zoom_changed = Signal(float)
 
     def __init__(self, interactive: bool) -> None:
@@ -99,10 +113,10 @@ class PageView(QGraphicsView):
         self._pixmap_item.setScale(page_w / max(1, pixmap.width()))
         self.scene().setSceneRect(QRectF(0, 0, page_w, page_h))
 
-    def set_overlays(self, overlays: list[tuple[int, QPainterPath, str]]) -> None:
+    def set_overlays(self, overlays: list[tuple[object, QPainterPath, str]]) -> None:
         for item in self.overlays:
             self.scene().removeItem(item)
-        self.overlays = [ShapeOverlay(i, r, tip) for i, r, tip in overlays]
+        self.overlays = [ShapeOverlay(key, n, r, tip) for n, (key, r, tip) in enumerate(overlays)]
         for item in self.overlays:
             self.scene().addItem(item)
 
@@ -128,7 +142,7 @@ class PageView(QGraphicsView):
 
     # ---- clicks ------------------------------------------------------
 
-    def shape_at(self, scene_pos: QPointF) -> int | None:
+    def shape_at(self, scene_pos: QPointF):
         """The smallest shape under the point: a background is usually the
         largest, so the smallest one is the most specific choice."""
         hits = [o for o in self.overlays if o.path().contains(scene_pos)]
@@ -141,9 +155,9 @@ class PageView(QGraphicsView):
             # Smallest first; among equal sizes the topmost (drawn last),
             # since PDFs often paint the same image or box twice.
             r = o.path().boundingRect()
-            return round(r.width() * r.height(), 1), -o.index
+            return round(r.width() * r.height(), 1), -o.order
 
-        return min(hits, key=key).index
+        return min(hits, key=key).key
 
     def mousePressEvent(self, event) -> None:  # noqa: N802 - Qt override
         self._press_pos = event.position()
@@ -156,6 +170,6 @@ class PageView(QGraphicsView):
         moved = (event.position() - self._press_pos).manhattanLength()
         self._press_pos = None
         if moved <= CLICK_SLOP_PX and event.button() == Qt.MouseButton.LeftButton:
-            index = self.shape_at(self.mapToScene(event.position().toPoint()))
-            if index is not None:
-                self.shape_clicked.emit(index)
+            key = self.shape_at(self.mapToScene(event.position().toPoint()))
+            if key is not None:
+                self.shape_clicked.emit(key)

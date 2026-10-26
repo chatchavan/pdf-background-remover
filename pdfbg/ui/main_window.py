@@ -23,8 +23,8 @@ from PySide6.QtWidgets import (
 )
 
 from pdfbg.engine.classify import Rules, Shape, rule_removes
-from pdfbg.engine.document import Document, Overrides, PagePlan, output_path
-from pdfbg.ui.coords import pdf_to_view, shape_path
+from pdfbg.engine.document import Document, ImageRegion, Overrides, PagePlan, RegionOverrides, output_path, region_rule
+from pdfbg.ui.coords import box_path, pdf_to_view, shape_path
 from pdfbg.ui.page_view import ZOOM_STEP, PageView, ShapeState
 from pdfbg.ui.rules_panel import RulesPanel, colour_hex
 
@@ -48,7 +48,10 @@ class MainWindow(QMainWindow):
         self.pno = 0
         # (page, shape id) -> True to remove / False to keep, beating the rules
         self.overrides: Overrides = {}
+        # (page, image item id, region index) -> True to clean / False to keep
+        self.region_overrides: RegionOverrides = {}
         self.pick_mode = False
+        self._region_keys: list[tuple[int, int]] = []  # region overlays now shown
 
         central = QWidget()
         root = QVBoxLayout(central)
@@ -65,7 +68,7 @@ class MainWindow(QMainWindow):
         self.before = PageView(interactive=True)
         self.after = PageView(interactive=False)
         self.splitter = QSplitter()
-        for title, view in (("Before — click shapes to toggle", self.before), ("After", self.after)):
+        for title, view in (("Before — click shapes or image regions to toggle", self.before), ("After", self.after)):
             box = QWidget()
             bl = QVBoxLayout(box)
             bl.setContentsMargins(0, 0, 0, 0)
@@ -208,6 +211,7 @@ class MainWindow(QMainWindow):
             QMessageBox.warning(self, "Cannot open", f"{path}\n\n{exc}")
             return
         self.doc, self.render_doc, self.pno, self.overrides = doc, render_doc, 0, {}
+        self.region_overrides = {}
         self.panel.pick_btn.setChecked(False)
         self.file_label.setText(Path(path).name)
         self.panel.save_target.setText(f"→ {output_path(path).name}")
@@ -227,7 +231,7 @@ class MainWindow(QMainWindow):
                 return
         QGuiApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
         try:
-            self.doc.save(dest, self.panel.rules(), self.overrides)
+            self.doc.save(dest, self.panel.rules(), self.overrides, self.region_overrides)
         except Exception as exc:  # noqa: BLE001 - show any save failure to the user
             QGuiApplication.restoreOverrideCursor()
             QMessageBox.warning(self, "Cannot save", f"{dest}\n\n{exc}")
@@ -258,8 +262,8 @@ class MainWindow(QMainWindow):
         page = self.render_doc[self.pno]
         w, h = page.rect.width, page.rect.height
         self.before.set_page(to_qpixmap(page.get_pixmap(dpi=PREVIEW_DPI, alpha=False)), w, h)
-        m = pdf_to_view(page, self.doc.analyse(self.pno).crop)
-        self.before.set_overlays([(s.id, shape_path(s, m), self._tooltip(s, m)) for s in self._shapes()])
+        self._region_keys = []
+        self._set_overlays([])
         self.page_label.setText(f"{self.pno + 1} / {self.doc.page_count}")
         self.prev_btn.setEnabled(self.pno > 0)
         self.next_btn.setEnabled(self.pno < self.doc.page_count - 1)
@@ -268,6 +272,33 @@ class MainWindow(QMainWindow):
             half = self.splitter.width() // 2
             self.splitter.setSizes([half, half])
             self.before.zoom_to_fit()
+
+    def _set_overlays(self, regions: list[ImageRegion]) -> None:
+        """Shape overlays, then region overlays on top of their images."""
+        assert self.doc is not None and self.render_doc is not None
+        m = pdf_to_view(self.render_doc[self.pno], self.doc.analyse(self.pno).crop)
+        overlays: list = [(s.id, shape_path(s, m), self._tooltip(s, m)) for s in self._shapes()]
+        overlays += [((r.item_id, r.index), box_path(r.box, m), self._region_tooltip(r)) for r in regions]
+        self.before.set_overlays(overlays)
+        self._region_keys = [(r.item_id, r.index) for r in regions]
+
+    def _regions(self, plan: PagePlan) -> list[ImageRegion]:
+        assert self.doc is not None
+        if not self.panel.rules().clean_images:
+            return []
+        return self.doc.image_regions(self.pno, plan.removed)
+
+    @staticmethod
+    def _region_tooltip(r: ImageRegion) -> str:
+        bg = colour_hex(tuple(c / 255 for c in r.region.bg))  # type: ignore[arg-type]
+        if r.is_text:
+            n = len(r.region.lines)
+            lines = [f"Text in image, {n} line{'s' * (n != 1)}", f"background {bg}"]
+        else:
+            lines = ["Colour block in image", bg]
+        if r.region.near_white:
+            lines.append("near-white")
+        return "\n".join(lines)
 
     @staticmethod
     def _tooltip(s: Shape, m: pymupdf.Matrix) -> str:
@@ -283,7 +314,7 @@ class MainWindow(QMainWindow):
 
     def _plan(self) -> PagePlan:
         assert self.doc is not None
-        return self.doc.plan(self.pno, self.panel.rules(), self.overrides)
+        return self.doc.plan(self.pno, self.panel.rules(), self.overrides, self.region_overrides)
 
     def _refresh(self) -> None:
         if self.doc is None:
@@ -291,23 +322,36 @@ class MainWindow(QMainWindow):
         QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
         try:
             rules = self.panel.rules()
+            if rules.clean_images:
+                self.statusBar().showMessage("Reading text in images…")
+                QApplication.processEvents()
             plan = self._plan()
-            preview = pymupdf.open(stream=self.doc.preview_bytes(self.pno, rules, self.overrides))
+            regions = self._regions(plan)
+            if [(r.item_id, r.index) for r in regions] != self._region_keys:
+                self._set_overlays(regions)
+            preview = pymupdf.open(stream=self.doc.preview_bytes(
+                self.pno, rules, self.overrides, self.region_overrides))
             page = preview[0]
             self.after.set_page(
                 to_qpixmap(page.get_pixmap(dpi=PREVIEW_DPI, alpha=False)), page.rect.width, page.rect.height
             )
         finally:
             QApplication.restoreOverrideCursor()
+            self.statusBar().clearMessage()
         self._restyle_overlays()
-        by_hand = sum(1 for (p, _i) in self.overrides if p == self.pno)
+        by_hand = sum(1 for k in self.overrides if k[0] == self.pno) + sum(
+            1 for k in self.region_overrides if k[0] == self.pno)
+        total = len(self.overrides) + len(self.region_overrides)
         self.panel.hand_label.setText(
-            f"{by_hand} on this page, {len(self.overrides)} in total.\n"
-            "Click a shape in “Before” to remove or keep it."
+            f"{by_hand} on this page, {total} in total.\n"
+            "Click a shape or image region in “Before” to toggle it."
         )
         summary = f"This page: {len(plan.removed)} of {len(self._shapes())} shapes removed"
         if plan.darkened:
             summary += f", {len(plan.darkened)} text runs darkened"
+        if rules.clean_images:
+            cleaned = sum(len(v) for v in plan.cleaned.values())
+            summary += f", {cleaned} of {len(regions)} image regions cleaned"
         self.panel.summary.setText(summary + ".")
 
     def _restyle_overlays(self) -> None:
@@ -315,11 +359,42 @@ class MainWindow(QMainWindow):
             return
         rules = self.panel.rules()
         by_id = {s.id: s for s in self._shapes()}
+        regions = {(r.item_id, r.index): r for r in self._regions(self._plan())} if self._region_keys else {}
         show = self.panel.show_marks.isChecked()
         for overlay in self.before.overlays:
-            overlay.set_state(self._state(by_id[overlay.index], rules), show)
+            if isinstance(overlay.key, tuple):
+                state = self._region_state(regions[overlay.key], rules)
+            else:
+                state = self._state(by_id[overlay.key], rules)
+            overlay.set_state(state, show)
 
-    def _shape_clicked(self, shape_id: int) -> None:
+    def _region_state(self, r: ImageRegion, rules: Rules) -> ShapeState:
+        by_rule = region_rule(r.region, rules)
+        hand = self.region_overrides.get((self.pno, r.item_id, r.index))
+        if hand is None or hand == by_rule:
+            return ShapeState.CLEANED_BY_RULE if by_rule else ShapeState.KEPT
+        return ShapeState.CLEANED_BY_HAND if hand else ShapeState.KEPT_BY_HAND
+
+    def _region_clicked(self, key: tuple[int, int]) -> None:
+        if self.pick_mode:
+            self.panel.pick_btn.setChecked(False)
+            self.statusBar().showMessage("Only solid fills have a colour to pick.", 5000)
+            return
+        assert self.doc is not None
+        r = next(r for r in self._regions(self._plan()) if (r.item_id, r.index) == key)
+        by_rule = region_rule(r.region, self.panel.rules())
+        full = (self.pno, *key)
+        now = self.region_overrides.get(full, by_rule)
+        if (not now) == by_rule:
+            self.region_overrides.pop(full, None)  # back to what the rules say
+        else:
+            self.region_overrides[full] = not now
+        self._refresh()
+
+    def _shape_clicked(self, shape_id) -> None:
+        if isinstance(shape_id, tuple):
+            self._region_clicked(shape_id)
+            return
         assert self.doc is not None
         shape = self.doc.analyse(self.pno).shape(shape_id)
         if self.pick_mode:
@@ -344,8 +419,10 @@ class MainWindow(QMainWindow):
 
     def _reset_page(self) -> None:
         self.overrides = {k: v for k, v in self.overrides.items() if k[0] != self.pno}
+        self.region_overrides = {k: v for k, v in self.region_overrides.items() if k[0] != self.pno}
         self._refresh()
 
     def _reset_all(self) -> None:
         self.overrides.clear()
+        self.region_overrides.clear()
         self._refresh()

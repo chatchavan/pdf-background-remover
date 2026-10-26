@@ -6,12 +6,15 @@ from PySide6.QtCore import Qt, Signal
 from PySide6.QtGui import QColor, QIcon, QPixmap
 from PySide6.QtWidgets import (
     QCheckBox,
+    QComboBox,
+    QFrame,
     QGroupBox,
     QHBoxLayout,
     QLabel,
     QListWidget,
     QListWidgetItem,
     QPushButton,
+    QScrollArea,
     QSlider,
     QVBoxLayout,
     QWidget,
@@ -19,6 +22,12 @@ from PySide6.QtWidgets import (
 
 from pdfbg.engine.classify import Rules
 from pdfbg.engine.colour import RGB
+from pdfbg.raster.clean import METHOD_OCR_TEXT, METHOD_UNMIX
+
+IMAGE_METHODS = [
+    (METHOD_UNMIX, "Redraw ink on white", "Keeps the original lettering; adds invisible OCR text so the page stays searchable"),
+    (METHOD_OCR_TEXT, "Replace with OCR text", "Draws the recognised text in Helvetica; OCR errors show"),
+]
 
 
 def colour_hex(c: RGB) -> str:
@@ -41,8 +50,18 @@ class RulesPanel(QWidget):
 
     def __init__(self) -> None:
         super().__init__()
-        self.setFixedWidth(290)
-        layout = QVBoxLayout(self)
+        self.setFixedWidth(300)
+        outer = QVBoxLayout(self)
+        outer.setContentsMargins(0, 0, 0, 0)
+        # The rule groups scroll on short screens; summary and Save stay put.
+        groups = QWidget()
+        layout = QVBoxLayout(groups)
+        scroll = QScrollArea()
+        scroll.setWidget(groups)
+        scroll.setWidgetResizable(True)
+        scroll.setFrameShape(QFrame.Shape.NoFrame)
+        scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        outer.addWidget(scroll, 1)
 
         remove_box = QGroupBox("Remove")
         rb = QVBoxLayout(remove_box)
@@ -85,9 +104,24 @@ class RulesPanel(QWidget):
         tl.addLayout(srow)
         layout.addWidget(text_box)
 
+        image_box = QGroupBox("Text in images")
+        il = QVBoxLayout(image_box)
+        self.clean_images = QCheckBox("Clean text in images (OCR)")
+        self.clean_images.setToolTip(
+            "Whitens the coloured background behind text inside raster images,\n"
+            "and flat colour blocks. Reads the text with OCR, which takes a moment per image."
+        )
+        il.addWidget(self.clean_images)
+        self.image_method = QComboBox()
+        for key, label, tip in IMAGE_METHODS:
+            self.image_method.addItem(label, key)
+            self.image_method.setItemData(self.image_method.count() - 1, tip, Qt.ItemDataRole.ToolTipRole)
+        il.addWidget(self.image_method)
+        layout.addWidget(image_box)
+
         hand_box = QGroupBox("Hand edits")
         hl = QVBoxLayout(hand_box)
-        self.hand_label = QLabel("Click a shape in “Before” to remove or keep it.")
+        self.hand_label = QLabel("Click a shape or image region in “Before” to toggle it.")
         self.hand_label.setWordWrap(True)
         hl.addWidget(self.hand_label)
         hrow = QHBoxLayout()
@@ -107,6 +141,8 @@ class RulesPanel(QWidget):
             "<span style='color:#dc2828'>┅┅</span> removed by rule<br>"
             "<span style='color:#dc2828'>━━</span> removed by hand<br>"
             "<span style='color:#1e963c'>┅┅</span> kept by hand<br>"
+            "<span style='color:#1e64e6'>┅┅</span> image region cleaned by rule<br>"
+            "<span style='color:#1e64e6'>━━</span> image region cleaned by hand<br>"
             "<span style='color:#777'>┄┄</span> other shapes (on hover)"
         )
         legend.setContentsMargins(22, 0, 0, 0)  # under the checkbox text
@@ -114,6 +150,10 @@ class RulesPanel(QWidget):
         layout.addWidget(preview_box)
 
         layout.addStretch(1)
+        bottom = QVBoxLayout()
+        bottom.setContentsMargins(9, 0, 9, 9)
+        outer.addLayout(bottom)
+        layout = bottom
         self.summary = QLabel()
         self.summary.setWordWrap(True)
         layout.addWidget(self.summary)
@@ -126,8 +166,10 @@ class RulesPanel(QWidget):
         self.save_target.setStyleSheet("color: gray; font-size: 11px;")
         layout.addWidget(self.save_target)
 
-        for cb in (self.under_content, self.near_white, self.shadings, self.images, self.darken):
+        for cb in (self.under_content, self.near_white, self.shadings, self.images, self.darken, self.clean_images):
             cb.toggled.connect(self.rules_changed)
+        self.clean_images.toggled.connect(self.image_method.setEnabled)
+        self.image_method.currentIndexChanged.connect(self.rules_changed)
         self.show_marks.toggled.connect(self.show_marks_changed)
         self.darken.toggled.connect(self.threshold.setEnabled)
         self.threshold.valueChanged.connect(self._threshold_moved)
@@ -141,7 +183,8 @@ class RulesPanel(QWidget):
     # ---- rules <-> widgets ------------------------------------------
 
     def set_rules(self, rules: Rules) -> None:
-        widgets = (self.under_content, self.near_white, self.shadings, self.images, self.darken, self.threshold)
+        widgets = (self.under_content, self.near_white, self.shadings, self.images, self.darken, self.threshold,
+                   self.clean_images, self.image_method)
         for w in widgets:
             w.blockSignals(True)
         self.under_content.setChecked(rules.under_content)
@@ -150,6 +193,9 @@ class RulesPanel(QWidget):
         self.images.setChecked(rules.images)
         self.darken.setChecked(rules.darken_text)
         self.threshold.setValue(round(rules.darken_threshold * 100))
+        self.clean_images.setChecked(rules.clean_images)
+        self.image_method.setCurrentIndex(max(0, self.image_method.findData(rules.image_method)))
+        self.image_method.setEnabled(rules.clean_images)
         for w in widgets:
             w.blockSignals(False)
         self._picked = list(rules.picked_colours)
@@ -165,6 +211,8 @@ class RulesPanel(QWidget):
             darken_text=self.darken.isChecked(),
             darken_threshold=self.threshold.value() / 100,
             picked_colours=list(self._picked),
+            clean_images=self.clean_images.isChecked(),
+            image_method=self.image_method.currentData(),
         )
 
     def add_colour(self, c: RGB) -> None:

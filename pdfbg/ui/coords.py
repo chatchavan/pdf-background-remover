@@ -44,7 +44,10 @@ def _pt(xy, m: pymupdf.Matrix) -> tuple[float, float]:
 
 
 def _box_path(shape: Shape, m: pymupdf.Matrix) -> QPainterPath:
-    b = shape.item.bbox
+    return box_path(shape.item.bbox, m)
+
+
+def box_path(b: Box, m: pymupdf.Matrix) -> QPainterPath:
     r = pymupdf.Rect(b.x0, b.y0, b.x1, b.y1) * m
     qp = QPainterPath()
     qp.addRect(r.x0, r.y0, r.width, r.height)
