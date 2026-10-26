@@ -21,6 +21,8 @@ GROW_FRACTION = 0.9  # a new strip must be this much background to grow into
 LIGHT_INK = 0.6  # ink lighter than this luminance (0..1) prints as black
 SHADOW_MAX_CHROMA = 24
 SHADOW_MIN_LUMA = 110
+NEAR_WHITE = 242  # 0.95, as for vector fills
+PAGE_WHITE = 250  # a background this light (every channel) is the page itself
 
 
 @dataclass
@@ -29,6 +31,15 @@ class Region:
     bg: RGB
     ink: RGB
     lines: list[OcrLine] = field(default_factory=list)
+
+    @property
+    def is_text(self) -> bool:
+        """False for a flat colour block without text."""
+        return bool(self.lines)
+
+    @property
+    def near_white(self) -> bool:
+        return min(self.bg) >= NEAR_WHITE
 
     @property
     def print_ink(self) -> RGB:
@@ -71,25 +82,30 @@ def near_mask(img: np.ndarray, colour: RGB, tol: int = NEAR_TOL) -> np.ndarray:
     return diff.max(axis=2) <= tol
 
 
-def grow(near: np.ndarray, box: Box) -> Box:
+def grow(img: np.ndarray, box: Box, colour: RGB, tol: int) -> Box:
     """Grow a box outwards while the strip just outside each side is
-    background coloured: finds the rectangle of colour around the text."""
-    h, w = near.shape
+    background coloured: finds the rectangle of colour around the text.
+    Only the strips are compared, never the whole image."""
+    h, w, _ = img.shape
     x0, y0, x1, y1 = _clip(box, w, h)
     s = GROW_STEP
+
+    def background(strip: np.ndarray) -> bool:
+        return strip.size > 0 and near_mask(strip, colour, tol).mean() >= GROW_FRACTION
+
     changed = True
     while changed:
         changed = False
-        if x0 - s >= 0 and near[y0:y1, x0 - s : x0].mean() >= GROW_FRACTION:
+        if x0 - s >= 0 and background(img[y0:y1, x0 - s : x0]):
             x0 -= s
             changed = True
-        if x1 + s <= w and near[y0:y1, x1 : x1 + s].mean() >= GROW_FRACTION:
+        if x1 + s <= w and background(img[y0:y1, x1 : x1 + s]):
             x1 += s
             changed = True
-        if y0 - s >= 0 and near[y0 - s : y0, x0:x1].mean() >= GROW_FRACTION:
+        if y0 - s >= 0 and background(img[y0 - s : y0, x0:x1]):
             y0 -= s
             changed = True
-        if y1 + s <= h and near[y1 : y1 + s, x0:x1].mean() >= GROW_FRACTION:
+        if y1 + s <= h and background(img[y1 : y1 + s, x0:x1]):
             y1 += s
             changed = True
     return x0, y0, x1, y1
@@ -104,16 +120,14 @@ def _same(a: RGB, b: RGB, tol: int = NEAR_TOL) -> bool:
 
 
 def find_text_regions(img: np.ndarray, lines: list[OcrLine]) -> list[Region]:
-    """One region per block of background colour holding OCR lines."""
+    """One region per block of background colour holding OCR lines. Lines
+    on the plain white page get none."""
     regions: list[Region] = []
-    masks: dict[RGB, np.ndarray] = {}
     for line in lines:
         bg = background_colour(img, line.box)
-        key = next((k for k in masks if _same(k, bg)), None)
-        if key is None:
-            masks[bg] = near_mask(img, bg, tolerance(bg))
-            key = bg
-        box = grow(masks[key], line.box)
+        if min(bg) >= PAGE_WHITE:
+            continue
+        box = grow(img, line.box, bg, tolerance(bg))
         for r in regions:
             if _same(r.bg, bg) and _overlap(r.box, box):
                 r.box = (min(r.box[0], box[0]), min(r.box[1], box[1]), max(r.box[2], box[2]), max(r.box[3], box[3]))
@@ -136,6 +150,60 @@ def ink_colour(img: np.ndarray, region: Region) -> RGB:
     dist = np.abs(px - np.array(region.bg, dtype=np.int16)).max(axis=1)
     far = px[dist >= max(1, dist.max()) * 0.7]
     return tuple(int(v) for v in np.median(far, axis=0))  # type: ignore[return-value]
+
+
+# Flat colour blocks without text: the image is cut into cells, flat cells
+# of similar colour are joined, and a join that is big and nearly fills its
+# bounding box is a block.
+BLOCK_CELLS = 400  # cells along the longer image side
+BLOCK_CELL_FLAT = 12  # max channel spread inside a flat cell
+BLOCK_JOIN = 10  # max mean difference between neighbouring cells (gradients)
+BLOCK_MIN_AREA = 0.002  # of the image
+BLOCK_MIN_FILL = 0.85  # of the block's bounding box
+BLOCK_MIN_SIDE = 0.05  # of the shorter image side: thick rules and bars are not blocks
+
+
+def find_colour_blocks(img: np.ndarray, taken: list[Region]) -> list[Region]:
+    """Flat, non-white rectangles that no text region already covers."""
+    h, w, _ = img.shape
+    step = max(1, max(h, w) // 2000)  # sample big images sparsely
+    small = img[::step, ::step]
+    c = max(4, max(small.shape[:2]) // BLOCK_CELLS)
+    gh, gw = small.shape[0] // c, small.shape[1] // c
+    if gh < 2 or gw < 2:
+        return []
+    cells = small[: gh * c, : gw * c].reshape(gh, c, gw, c, 3)
+    mean = cells.mean(axis=(1, 3))
+    spread = (cells.max(axis=(1, 3)).astype(np.int16) - cells.min(axis=(1, 3))).max(axis=2)
+    flat = (spread <= BLOCK_CELL_FLAT) & (mean.min(axis=2) < NEAR_WHITE)
+    seen = np.zeros_like(flat)
+    blocks: list[Region] = []
+    for j, i in zip(*np.nonzero(flat)):
+        if seen[j, i]:
+            continue
+        seen[j, i] = True
+        stack, members = [(j, i)], []
+        while stack:
+            y, x = stack.pop()
+            members.append((y, x))
+            for ny, nx in ((y - 1, x), (y + 1, x), (y, x - 1), (y, x + 1)):
+                if (0 <= ny < gh and 0 <= nx < gw and flat[ny, nx] and not seen[ny, nx]
+                        and np.abs(mean[ny, nx] - mean[y, x]).max() <= BLOCK_JOIN):
+                    seen[ny, nx] = True
+                    stack.append((ny, nx))
+        ys, xs = zip(*members)
+        y0, y1, x0, x1 = min(ys), max(ys) + 1, min(xs), max(xs) + 1
+        if (len(members) < BLOCK_MIN_AREA * gh * gw
+                or len(members) < BLOCK_MIN_FILL * (y1 - y0) * (x1 - x0)
+                or min(y1 - y0, x1 - x0) < BLOCK_MIN_SIDE * min(gh, gw)):
+            continue
+        k = c * step
+        box = (int(x0) * k, int(y0) * k, min(w, int(x1) * k), min(h, int(y1) * k))
+        if any(_overlap(box, r.box) for r in taken):
+            continue
+        bg = tuple(int(v) for v in np.median(mean[ys, xs], axis=0).round())
+        blocks.append(Region(box, bg, bg))  # type: ignore[arg-type]
+    return blocks
 
 
 # ---- methods ---------------------------------------------------------
@@ -174,7 +242,7 @@ def clean_blank(img: np.ndarray, region: Region) -> np.ndarray:
     return out
 
 
-def whiten_shadow(img: np.ndarray, region: Region, margin_ratio: float = 0.08) -> np.ndarray:
+def whiten_shadow(img: np.ndarray, region: Region, margin_ratio: float = 0.12) -> np.ndarray:
     """Light, grey pixels in a ring around the region (drop shadows,
     anti-aliased edges) become white."""
     h, w, _ = img.shape
@@ -205,3 +273,23 @@ def _blend_of_bg_and_white(px: np.ndarray, bg: RGB, max_residual: float = 30.0) 
     t = np.clip((p @ d) / dd, 0.0, 1.0)
     residual = np.linalg.norm(p - t[..., None] * d, axis=2)
     return residual <= max_residual
+
+
+METHOD_UNMIX = "unmix"
+METHOD_OCR_TEXT = "ocr_text"
+
+
+def clean_image(img: np.ndarray, regions: list[Region], method: str) -> np.ndarray:
+    """All given regions cleaned with one method, plus their shadow rings.
+    Colour blocks have no ink to keep and are masked."""
+    out = img
+    for r in regions:
+        if not r.is_text:
+            out = clean_mask(out, r)
+        elif method == METHOD_OCR_TEXT:
+            out = clean_blank(out, r)
+        else:
+            out = clean_unmix(out, r)
+    for r in regions:
+        out = whiten_shadow(out, r)
+    return out

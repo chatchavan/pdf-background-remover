@@ -32,6 +32,9 @@ class Rules:
     darken_text: bool = True
     darken_threshold: float = 0.6  # text at least this light becomes black
     picked_colours: list[RGB] = field(default_factory=list)
+    # Raster images: clean the background behind their text (runs OCR).
+    clean_images: bool = False
+    image_method: str = "unmix"  # pdfbg.raster.clean.METHOD_*
 
 
 @dataclass

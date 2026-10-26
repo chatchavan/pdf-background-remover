@@ -5,6 +5,8 @@
 - A removed shading (`sh`), image (`Do`) or inline image is dropped.
 - Darkened text gets `0 g` (and `0 G` when stroked) before its showing
   operator and the original colour operators after it.
+- A cleaned raster image's `Do` paints a new image XObject instead (the
+  original stays for other uses) and is followed by its OCR text layer.
 
 A Form XObject with patches inside is cloned for that one `Do`, and the
 clone gets a new resource name. The original stays as it was, because other
@@ -12,6 +14,9 @@ pages or other placements may use it unchanged.
 """
 
 from __future__ import annotations
+
+from collections.abc import Hashable
+from dataclasses import dataclass, field
 
 import pikepdf
 
@@ -23,14 +28,44 @@ Chain = tuple[int, ...]
 Patches = dict[Chain, dict[int, list]]
 
 FILL_TO_NO_FILL = {"f": "n", "F": "n", "f*": "n", "B": "S", "B*": "S", "b": "s", "b*": "s"}
+TEXT_FONT = pikepdf.Name("/PdfbgHelv")
+
+
+@dataclass
+class TextLine:
+    """A line of OCR text in image pixels (top-left origin)."""
+
+    text: str
+    x: float
+    baseline: float
+    size: float
+    scale_x: float  # horizontal stretch to fit the OCR box
+    colour: tuple[float, float, float] | None  # None: invisible (render mode 3)
+
+
+@dataclass
+class ImageEdit:
+    """A cleaned replacement for one image placement."""
+
+    key: Hashable  # equal keys share one new image stream per output file
+    jpeg: bytes
+    width: int
+    height: int
+    lines: list[TextLine] = field(default_factory=list)
 
 
 def _op(name: str, *operands) -> Instr:
     return Instr(list(operands), pikepdf.Operator(name))
 
 
-def build_patches(items: list[Item], remove: set[int], darken: set[int]) -> Patches:
+def build_patches(
+    items: list[Item], remove: set[int], darken: set[int],
+    images: dict[int, ImageEdit] | None = None, streams: dict | None = None,
+) -> Patches:
+    """`images` maps image item ids to their cleaned replacement; `streams`
+    collects the new image streams so one output file holds each once."""
     patches: Patches = {}
+    streams = {} if streams is None else streams
     for it in items:
         chain, idx = it.loc
         if it.id in remove:
@@ -40,6 +75,8 @@ def build_patches(items: list[Item], remove: set[int], darken: set[int]) -> Patc
                 patches.setdefault(chain, {})[idx] = []
         elif it.id in darken:
             patches.setdefault(chain, {})[idx] = [_DarkenMarker(it)]
+        elif images and it.id in images and it.operator == "Do":
+            patches.setdefault(chain, {})[idx] = [_ImageMarker(images[it.id], streams)]
     return patches
 
 
@@ -64,6 +101,67 @@ class _DarkenMarker:
         return [*before, original, *after]
 
 
+class _ImageMarker:
+    """Placeholder for a cleaned image: needs the target file and the
+    resources of the stream it lands in."""
+
+    def __init__(self, edit: ImageEdit, streams: dict) -> None:
+        self.edit = edit
+        self.streams = streams
+
+    def expand(self, original, pdf: pikepdf.Pdf, resources: pikepdf.Dictionary) -> list:
+        e = self.edit
+        name = original.operands[0]
+        source = resources.XObject[name]
+        stream = self.streams.get(e.key)
+        if stream is None:
+            stream = pikepdf.Stream(pdf, b"")
+            stream.write(e.jpeg, filter=pikepdf.Name.DCTDecode)
+            stream.Type = pikepdf.Name.XObject
+            stream.Subtype = pikepdf.Name.Image
+            stream.Width = e.width
+            stream.Height = e.height
+            stream.ColorSpace = pikepdf.Name.DeviceRGB
+            stream.BitsPerComponent = 8
+            for key in ("/SMask", "/Interpolate", "/Intent"):
+                if key in source:
+                    stream[key] = source[key]
+            stream = pdf.make_indirect(stream)
+            self.streams[e.key] = stream
+        new_name = _free_name(resources.XObject, str(name)[1:] + "_clean")
+        resources.XObject[new_name] = stream
+        return [_op("Do", new_name), *self._text_layer(resources)]
+
+    def _text_layer(self, resources: pikepdf.Dictionary) -> list:
+        e = self.edit
+        if not e.lines:
+            return []
+        if "/Font" not in resources:
+            resources.Font = pikepdf.Dictionary()
+        resources.Font[TEXT_FONT] = pikepdf.Dictionary(
+            Type=pikepdf.Name.Font, Subtype=pikepdf.Name.Type1,
+            BaseFont=pikepdf.Name.Helvetica, Encoding=pikepdf.Name.WinAnsiEncoding,
+        )
+        # Image pixel space, y down: the unit square the image is drawn in,
+        # flipped and scaled. Glyphs get a negative y scale to stand upright.
+        ops = [_op("q"), _op("cm", 1 / e.width, 0, 0, -1 / e.height, 0, 1), _op("BT"), _op("Tf", TEXT_FONT, 1)]
+        for t in e.lines:
+            if t.colour is None:
+                ops.append(_op("Tr", 3))
+            else:
+                ops += [_op("Tr", 0), _op("rg", *t.colour)]
+            ops.append(_op("Tm", t.size * t.scale_x, 0, 0, -t.size, t.x, t.baseline))
+            ops.append(_op("Tj", pikepdf.String(t.text.encode("cp1252", "replace"))))
+        return ops + [_op("ET"), _op("Q")]
+
+
+def _free_name(names: pikepdf.Dictionary, base: str) -> pikepdf.Name:
+    n = 1
+    while pikepdf.Name(f"/{base}{n}") in names:
+        n += 1
+    return pikepdf.Name(f"/{base}{n}")
+
+
 def _prefixes(patches: Patches) -> set[Chain]:
     out: set[Chain] = set()
     for chain in patches:
@@ -85,13 +183,15 @@ def apply_patches(pdf: pikepdf.Pdf, page: pikepdf.Page, patches: Patches) -> Non
 
 
 def _copy_resources(resources: pikepdf.Object | None) -> pikepdf.Dictionary:
-    """A shallow copy whose /XObject subdictionary can be changed freely."""
+    """A shallow copy whose /XObject and /Font subdictionaries can be
+    changed freely."""
     out = pikepdf.Dictionary()
     if resources is not None:
         for key, value in resources.items():
             out[key] = value
-        if "/XObject" in resources:
-            out.XObject = pikepdf.Dictionary({k: v for k, v in resources.XObject.items()})
+        for sub in ("/XObject", "/Font"):
+            if sub in resources:
+                out[sub] = pikepdf.Dictionary({k: v for k, v in resources[sub].items()})
     return out
 
 
@@ -101,7 +201,12 @@ def _patch_ops(pdf, ops, chain: Chain, resources: pikepdf.Dictionary, patches: P
     for idx, ins in enumerate(ops):
         if idx in own:
             for rep in own[idx]:
-                out.extend(rep.expand(ins) if isinstance(rep, _DarkenMarker) else [rep])
+                if isinstance(rep, _DarkenMarker):
+                    out.extend(rep.expand(ins))
+                elif isinstance(rep, _ImageMarker):
+                    out.extend(rep.expand(ins, pdf, resources))
+                else:
+                    out.append(rep)
             continue
         sub = chain + (idx,)
         if sub in prefixes and not isinstance(ins, pikepdf.ContentStreamInlineImage) and str(ins.operator) == "Do":
@@ -126,10 +231,6 @@ def _clone_form(pdf, name, chain: Chain, resources: pikepdf.Dictionary, patches,
         if key not in ("/Length", "/Filter", "/DecodeParms", "/Resources"):
             clone[key] = value
     clone.Resources = inner_res
-    base = str(name)[1:]
-    n = 1
-    while pikepdf.Name(f"/{base}_nobg{n}") in xobjects:
-        n += 1
-    new_name = pikepdf.Name(f"/{base}_nobg{n}")
+    new_name = _free_name(xobjects, str(name)[1:] + "_nobg")
     xobjects[new_name] = clone
     return new_name

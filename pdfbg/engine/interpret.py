@@ -48,6 +48,10 @@ class Item:
     stroke_ops: list = field(default_factory=list)
     stroke_colour: RGB | None = None
     render_mode: int = 0
+    # Images only: the CTM that maps the unit square onto the page, and the
+    # image XObject's object id (None for inline images).
+    matrix: Matrix | None = None
+    ref: tuple[int, int] | None = None
 
     @property
     def is_shape(self) -> bool:
@@ -142,7 +146,7 @@ class PageWalker:
         for idx, ins in enumerate(ops):
             loc = (chain, idx)
             if isinstance(ins, pikepdf.ContentStreamInlineImage):
-                self._add("image", loc, Box(0, 0, 1, 1).transformed(gs.ctm), gs, operator="BI")
+                self._add("image", loc, Box(0, 0, 1, 1).transformed(gs.ctm), gs, operator="BI", matrix=gs.ctm)
                 continue
             op = str(ins.operator)
             a = list(ins.operands)
@@ -282,7 +286,8 @@ class PageWalker:
                     continue
                 subtype = str(xobj.get("/Subtype", ""))
                 if subtype == "/Image":
-                    self._add("image", loc, Box(0, 0, 1, 1).transformed(gs.ctm), gs, operator="Do")
+                    ref = xobj.objgen if xobj.is_indirect else None
+                    self._add("image", loc, Box(0, 0, 1, 1).transformed(gs.ctm), gs, operator="Do", matrix=gs.ctm, ref=ref)
                 elif subtype == "/Form" and depth < MAX_FORM_DEPTH:
                     self._walk_form(xobj, chain + (idx,), resources, gs, depth)
 
