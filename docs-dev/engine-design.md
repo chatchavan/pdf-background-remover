@@ -8,7 +8,7 @@
    - text or an image, or
    - vector content smaller than half the shape that is not near-white and not the shape's own colour (otherwise logos and outlined lettering, built from same-colour layers and white knock-outs, would count).
 
-   An image that sits inside an earlier non-white background is treated as an illustration, not a background.
+   An image that sits inside an earlier non-white background and covers less than half of it is treated as an illustration (an icon on a card), not a background.
 3. **Rules → plan** (`removed_ids`, `text_to_darken`):
    - Near-white shapes are kept unless that option is on. Picked colours remove fills regardless of content.
    - Otherwise the per-kind toggle applies to shapes with content on top.

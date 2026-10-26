@@ -5,10 +5,10 @@ from __future__ import annotations
 from enum import Enum
 
 from PySide6.QtCore import QPointF, QRectF, Qt, Signal
-from PySide6.QtGui import QBrush, QColor, QPainter, QPen, QPixmap
+from PySide6.QtGui import QBrush, QColor, QPainter, QPainterPath, QPen, QPixmap
 from PySide6.QtWidgets import (
+    QGraphicsPathItem,
     QGraphicsPixmapItem,
-    QGraphicsRectItem,
     QGraphicsScene,
     QGraphicsView,
 )
@@ -28,9 +28,9 @@ RED = QColor(220, 40, 40)
 GREEN = QColor(30, 150, 60)
 
 
-class ShapeOverlay(QGraphicsRectItem):
-    def __init__(self, index: int, rect: QRectF, tooltip: str) -> None:
-        super().__init__(rect)
+class ShapeOverlay(QGraphicsPathItem):
+    def __init__(self, index: int, path: QPainterPath, tooltip: str) -> None:
+        super().__init__(path)
         self.index = index
         self.state = ShapeState.KEPT
         self._hover = False
@@ -99,7 +99,7 @@ class PageView(QGraphicsView):
         self._pixmap_item.setScale(page_w / max(1, pixmap.width()))
         self.scene().setSceneRect(QRectF(0, 0, page_w, page_h))
 
-    def set_overlays(self, overlays: list[tuple[int, QRectF, str]]) -> None:
+    def set_overlays(self, overlays: list[tuple[int, QPainterPath, str]]) -> None:
         for item in self.overlays:
             self.scene().removeItem(item)
         self.overlays = [ShapeOverlay(i, r, tip) for i, r, tip in overlays]
@@ -131,10 +131,19 @@ class PageView(QGraphicsView):
     def shape_at(self, scene_pos: QPointF) -> int | None:
         """The smallest shape under the point: a background is usually the
         largest, so the smallest one is the most specific choice."""
-        hits = [o for o in self.overlays if o.rect().contains(scene_pos)]
+        hits = [o for o in self.overlays if o.path().contains(scene_pos)]
+        if not hits:  # hairlines have no inside: accept a near miss
+            near = QRectF(scene_pos.x() - 2, scene_pos.y() - 2, 4, 4)
+            hits = [o for o in self.overlays if o.path().boundingRect().intersects(near)]
         if not hits:
             return None
-        return min(hits, key=lambda o: o.rect().width() * o.rect().height()).index
+        def key(o: ShapeOverlay) -> tuple[float, int]:
+            # Smallest first; among equal sizes the topmost (drawn last),
+            # since PDFs often paint the same image or box twice.
+            r = o.path().boundingRect()
+            return round(r.width() * r.height(), 1), -o.index
+
+        return min(hits, key=key).index
 
     def mousePressEvent(self, event) -> None:  # noqa: N802 - Qt override
         self._press_pos = event.position()

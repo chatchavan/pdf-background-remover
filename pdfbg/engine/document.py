@@ -14,7 +14,7 @@ import pikepdf
 
 from pdfbg.engine.classify import Rules, Shape, find_shapes, removed_ids, text_to_darken
 from pdfbg.engine.geometry import Box
-from pdfbg.engine.interpret import Item, page_box, walk_page
+from pdfbg.engine.interpret import Item, crop_box, page_box, walk_page
 from pdfbg.engine.rewrite import apply_patches, build_patches
 
 Overrides = dict[tuple[int, int], bool]  # (page, shape id) -> remove?
@@ -32,6 +32,7 @@ class PageAnalysis:
     items: list[Item]
     shapes: list[Shape]
     box: Box  # MediaBox, PDF user space
+    crop: Box  # CropBox within it: the area a viewer shows
 
     def shape(self, shape_id: int) -> Shape:
         return next(s for s in self.shapes if s.id == shape_id)
@@ -58,7 +59,7 @@ class Document:
             page = self.pdf.pages[pno]
             box = page_box(page.obj)
             items = walk_page(page)
-            self._analyses[pno] = PageAnalysis(items, find_shapes(items, box), box)
+            self._analyses[pno] = PageAnalysis(items, find_shapes(items, box), box, crop_box(page.obj))
         return self._analyses[pno]
 
     def plan(self, pno: int, rules: Rules, overrides: Overrides | None = None) -> PagePlan:

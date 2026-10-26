@@ -17,7 +17,8 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from pdfbg.mock_engine import RGB, Rules
+from pdfbg.engine.classify import Rules
+from pdfbg.engine.colour import RGB
 
 
 def colour_hex(c: RGB) -> str:
@@ -32,6 +33,7 @@ def swatch_icon(c: RGB, size: int = 14) -> QIcon:
 
 class RulesPanel(QWidget):
     rules_changed = Signal()
+    show_marks_changed = Signal(bool)
     pick_mode_changed = Signal(bool)
     reset_page_requested = Signal()
     reset_all_requested = Signal()
@@ -96,13 +98,20 @@ class RulesPanel(QWidget):
         hl.addLayout(hrow)
         layout.addWidget(hand_box)
 
+        preview_box = QGroupBox("Preview")
+        pl = QVBoxLayout(preview_box)
+        self.show_marks = QCheckBox("Show marks")
+        self.show_marks.setChecked(True)
+        pl.addWidget(self.show_marks)
         legend = QLabel(
             "<span style='color:#dc2828'>┅┅</span> removed by rule<br>"
             "<span style='color:#dc2828'>━━</span> removed by hand<br>"
             "<span style='color:#1e963c'>┅┅</span> kept by hand<br>"
             "<span style='color:#777'>┄┄</span> other shapes (on hover)"
         )
-        layout.addWidget(legend)
+        legend.setContentsMargins(22, 0, 0, 0)  # under the checkbox text
+        pl.addWidget(legend)
+        layout.addWidget(preview_box)
 
         layout.addStretch(1)
         self.summary = QLabel()
@@ -119,6 +128,7 @@ class RulesPanel(QWidget):
 
         for cb in (self.under_content, self.near_white, self.shadings, self.images, self.darken):
             cb.toggled.connect(self.rules_changed)
+        self.show_marks.toggled.connect(self.show_marks_changed)
         self.darken.toggled.connect(self.threshold.setEnabled)
         self.threshold.valueChanged.connect(self._threshold_moved)
         self.pick_btn.toggled.connect(self.pick_mode_changed)

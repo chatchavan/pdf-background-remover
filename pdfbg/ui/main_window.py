@@ -4,11 +4,12 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from PySide6.QtCore import QRectF, Qt
-from PySide6.QtGui import QAction, QImage, QKeySequence, QPixmap
+import pymupdf
+from PySide6.QtCore import Qt
+from PySide6.QtGui import QAction, QGuiApplication, QImage, QKeySequence, QPixmap
 from PySide6.QtWidgets import (
+    QApplication,
     QButtonGroup,
-    QCheckBox,
     QFileDialog,
     QHBoxLayout,
     QLabel,
@@ -21,20 +22,16 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from pdfbg.mock_engine import MockDocument, Rules, ShapeInfo, rule_removes
+from pdfbg.engine.classify import Rules, Shape, rule_removes
+from pdfbg.engine.document import Document, Overrides, PagePlan, output_path
+from pdfbg.ui.coords import pdf_to_view, shape_path
 from pdfbg.ui.page_view import ZOOM_STEP, PageView, ShapeState
 from pdfbg.ui.rules_panel import RulesPanel, colour_hex
 
-PREVIEW_DPI = 110
-SUFFIX = " (no background)"
+PREVIEW_DPI = 144
 
 
-def output_path(src: str) -> Path:
-    p = Path(src)
-    return p.with_name(p.stem + SUFFIX + p.suffix)
-
-
-def to_qpixmap(pix) -> QPixmap:
+def to_qpixmap(pix: pymupdf.Pixmap) -> QPixmap:
     fmt = QImage.Format.Format_RGB888 if pix.n == 3 else QImage.Format.Format_RGBA8888
     return QPixmap.fromImage(QImage(pix.samples, pix.width, pix.height, pix.stride, fmt).copy())
 
@@ -46,10 +43,11 @@ class MainWindow(QMainWindow):
         self.resize(1400, 900)
         self.setAcceptDrops(True)
 
-        self.doc: MockDocument | None = None
+        self.doc: Document | None = None
+        self.render_doc: pymupdf.Document | None = None
         self.pno = 0
-        # (page, shape index) -> True to remove / False to keep, beating the rules
-        self.overrides: dict[tuple[int, int], bool] = {}
+        # (page, shape id) -> True to remove / False to keep, beating the rules
+        self.overrides: Overrides = {}
         self.pick_mode = False
 
         central = QWidget()
@@ -93,6 +91,7 @@ class MainWindow(QMainWindow):
         self._sync_views(self.after, self.before)
         self.before.zoom_changed.connect(self._zoom_label_update)
         self.panel.rules_changed.connect(self._refresh)
+        self.panel.show_marks_changed.connect(self._restyle_overlays)
         self.panel.pick_mode_changed.connect(self._set_pick_mode)
         self.panel.reset_page_requested.connect(self._reset_page)
         self.panel.reset_all_requested.connect(self._reset_all)
@@ -102,6 +101,10 @@ class MainWindow(QMainWindow):
         open_action.setShortcut(QKeySequence.StandardKey.Open)
         open_action.triggered.connect(self._open_dialog)
         self.addAction(open_action)
+        save_action = QAction("Save copy", self)
+        save_action.setShortcut(QKeySequence.StandardKey.Save)
+        save_action.triggered.connect(self._save)
+        self.addAction(save_action)
         self._set_loaded(False)
 
     # ---- layout ------------------------------------------------------
@@ -146,15 +149,10 @@ class MainWindow(QMainWindow):
         self.zoom_fit_btn.clicked.connect(lambda: self._zoom_target().zoom_to_fit())
         for w in (self.zoom_out_btn, self.zoom_fit_btn, self.zoom_in_btn, self.zoom_label):
             bar.addWidget(w)
-        bar.addSpacing(24)
 
-        self.outlines = QCheckBox("Show marks")
-        self.outlines.setChecked(True)
-        self.outlines.toggled.connect(self._restyle_overlays)
-        bar.addWidget(self.outlines)
         self.toolbar_widgets = [
             self.prev_btn, self.next_btn, self.zoom_out_btn, self.zoom_fit_btn,
-            self.zoom_in_btn, self.outlines, *self.mode_group.buttons(),
+            self.zoom_in_btn, *self.mode_group.buttons(),
         ]
         return bar
 
@@ -204,11 +202,13 @@ class MainWindow(QMainWindow):
 
     def open_file(self, path: str) -> None:
         try:
-            doc = MockDocument(path)
+            doc = Document(path)
+            render_doc = pymupdf.open(path)
         except Exception as exc:  # noqa: BLE001 - show any open failure to the user
             QMessageBox.warning(self, "Cannot open", f"{path}\n\n{exc}")
             return
-        self.doc, self.pno, self.overrides = doc, 0, {}
+        self.doc, self.render_doc, self.pno, self.overrides = doc, render_doc, 0, {}
+        self.panel.pick_btn.setChecked(False)
         self.file_label.setText(Path(path).name)
         self.panel.save_target.setText(f"→ {output_path(path).name}")
         self._set_loaded(True)
@@ -217,9 +217,23 @@ class MainWindow(QMainWindow):
     def _save(self) -> None:
         if self.doc is None:
             return
-        QMessageBox.information(
-            self, "Mock", f"This is the UI mock: nothing is written.\n\nWould save:\n{output_path(self.doc.path)}"
-        )
+        dest = output_path(self.doc.path)
+        if dest.exists():
+            answer = QMessageBox.question(
+                self, "Replace?", f"“{dest.name}” already exists. Replace it?",
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.Cancel,
+            )
+            if answer != QMessageBox.StandardButton.Yes:
+                return
+        QGuiApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
+        try:
+            self.doc.save(dest, self.panel.rules(), self.overrides)
+        except Exception as exc:  # noqa: BLE001 - show any save failure to the user
+            QGuiApplication.restoreOverrideCursor()
+            QMessageBox.warning(self, "Cannot save", f"{dest}\n\n{exc}")
+            return
+        QGuiApplication.restoreOverrideCursor()
+        self.statusBar().showMessage(f"Saved {dest}", 8000)
 
     # ---- pages and shapes -------------------------------------------
 
@@ -228,25 +242,24 @@ class MainWindow(QMainWindow):
             self.pno = pno
             self._show_page(fit=False)
 
-    def _removes(self, pno: int, shape: ShapeInfo, rules: Rules) -> bool:
-        return self.overrides.get((pno, shape.index), rule_removes(shape, rules))
+    def _shapes(self) -> list[Shape]:
+        assert self.doc is not None
+        return self.doc.analyse(self.pno).shapes
 
-    def _state(self, shape: ShapeInfo, rules: Rules) -> ShapeState:
+    def _state(self, shape: Shape, rules: Rules) -> ShapeState:
         by_rule = rule_removes(shape, rules)
-        hand = self.overrides.get((self.pno, shape.index))
+        hand = self.overrides.get((self.pno, shape.id))
         if hand is None or hand == by_rule:
             return ShapeState.REMOVED_BY_RULE if by_rule else ShapeState.KEPT
         return ShapeState.REMOVED_BY_HAND if hand else ShapeState.KEPT_BY_HAND
 
     def _show_page(self, fit: bool) -> None:
-        assert self.doc is not None
-        w, h = self.doc.page_size(self.pno)
-        self.before.set_page(to_qpixmap(self.doc.render(self.pno, PREVIEW_DPI)), w, h)
-        self.before.set_overlays([
-            (s.index, QRectF(s.rect.x0, s.rect.y0, s.rect.width, s.rect.height), self._tooltip(s))
-            for s in self.doc.shapes(self.pno)
-        ])
-        self.after.set_page(QPixmap(), w, h)
+        assert self.doc is not None and self.render_doc is not None
+        page = self.render_doc[self.pno]
+        w, h = page.rect.width, page.rect.height
+        self.before.set_page(to_qpixmap(page.get_pixmap(dpi=PREVIEW_DPI, alpha=False)), w, h)
+        m = pdf_to_view(page, self.doc.analyse(self.pno).crop)
+        self.before.set_overlays([(s.id, shape_path(s, m), self._tooltip(s, m)) for s in self._shapes()])
         self.page_label.setText(f"{self.pno + 1} / {self.doc.page_count}")
         self.prev_btn.setEnabled(self.pno > 0)
         self.next_btn.setEnabled(self.pno < self.doc.page_count - 1)
@@ -256,54 +269,69 @@ class MainWindow(QMainWindow):
             self.splitter.setSizes([half, half])
             self.before.zoom_to_fit()
 
-    def _tooltip(self, s: ShapeInfo) -> str:
-        what = {"fill": "Filled shape", "shading": "Shading", "image": "Image"}[s.kind]
-        lines = [
-            f"{what}, {colour_hex(s.fill)}",
-            f"{s.rect.width:.0f} × {s.rect.height:.0f} pt",
-            "content on top" if s.under_content else "nothing on top",
-        ]
+    @staticmethod
+    def _tooltip(s: Shape, m: pymupdf.Matrix) -> str:
+        what = {"fill": "Filled shape", "shading": "Gradient / shading", "image": "Image"}[s.kind]
+        if s.colour is not None:
+            what += f", {colour_hex(s.colour)}"
+        b = s.item.bbox
+        r = pymupdf.Rect(b.x0, b.y0, b.x1, b.y1) * m
+        lines = [what, f"{r.width:.0f} × {r.height:.0f} pt", "content on top" if s.under_content else "nothing on top"]
         if s.near_white:
             lines.append("near-white")
         return "\n".join(lines)
 
+    def _plan(self) -> PagePlan:
+        assert self.doc is not None
+        return self.doc.plan(self.pno, self.panel.rules(), self.overrides)
+
     def _refresh(self) -> None:
         if self.doc is None:
             return
-        rules = self.panel.rules()
-        shapes = self.doc.shapes(self.pno)
-        removed = [s for s in shapes if self._removes(self.pno, s, rules)]
-        w, h = self.doc.page_size(self.pno)
-        self.after.set_page(to_qpixmap(self.doc.render(self.pno, PREVIEW_DPI, removed)), w, h)
+        QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
+        try:
+            rules = self.panel.rules()
+            plan = self._plan()
+            preview = pymupdf.open(stream=self.doc.preview_bytes(self.pno, rules, self.overrides))
+            page = preview[0]
+            self.after.set_page(
+                to_qpixmap(page.get_pixmap(dpi=PREVIEW_DPI, alpha=False)), page.rect.width, page.rect.height
+            )
+        finally:
+            QApplication.restoreOverrideCursor()
         self._restyle_overlays()
         by_hand = sum(1 for (p, _i) in self.overrides if p == self.pno)
-        total_hand = len(self.overrides)
         self.panel.hand_label.setText(
-            f"{by_hand} on this page, {total_hand} in total.\nClick a shape in “Before” to remove or keep it."
+            f"{by_hand} on this page, {len(self.overrides)} in total.\n"
+            "Click a shape in “Before” to remove or keep it."
         )
-        self.panel.summary.setText(
-            f"This page: {len(removed)} of {len(shapes)} shapes removed."
-            + ("\nLight text is darkened (not shown in the mock)." if rules.darken_text else "")
-        )
+        summary = f"This page: {len(plan.removed)} of {len(self._shapes())} shapes removed"
+        if plan.darkened:
+            summary += f", {len(plan.darkened)} text runs darkened"
+        self.panel.summary.setText(summary + ".")
 
     def _restyle_overlays(self) -> None:
         if self.doc is None:
             return
         rules = self.panel.rules()
-        shapes = self.doc.shapes(self.pno)
+        by_id = {s.id: s for s in self._shapes()}
+        show = self.panel.show_marks.isChecked()
         for overlay in self.before.overlays:
-            overlay.set_state(self._state(shapes[overlay.index], rules), self.outlines.isChecked())
+            overlay.set_state(self._state(by_id[overlay.index], rules), show)
 
-    def _shape_clicked(self, index: int) -> None:
+    def _shape_clicked(self, shape_id: int) -> None:
         assert self.doc is not None
-        shape = self.doc.shapes(self.pno)[index]
+        shape = self.doc.analyse(self.pno).shape(shape_id)
         if self.pick_mode:
-            self.panel.add_colour(shape.fill)
             self.panel.pick_btn.setChecked(False)
+            if shape.colour is None or shape.kind != "fill":
+                self.statusBar().showMessage("Only solid fills have a colour to pick.", 5000)
+            else:
+                self.panel.add_colour(shape.colour)
             return
         rules = self.panel.rules()
-        key = (self.pno, index)
-        now_removed = self._removes(self.pno, shape, rules)
+        key = (self.pno, shape_id)
+        now_removed = self.overrides.get(key, rule_removes(shape, rules))
         if (not now_removed) == rule_removes(shape, rules):
             self.overrides.pop(key, None)  # back to what the rules say
         else:

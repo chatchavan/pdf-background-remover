@@ -91,6 +91,16 @@ def page_box(page: pikepdf.Object) -> Box:
     return Box(min(x0, x1), min(y0, y1), max(x0, x1), max(y0, y1))
 
 
+def crop_box(page: pikepdf.Object) -> Box:
+    """The visible area: CropBox (inheritable) within the MediaBox."""
+    media = page_box(page)
+    cb = inherited(page, "/CropBox")
+    if cb is None:
+        return media
+    x0, y0, x1, y1 = (float(v) for v in cb)
+    return Box(min(x0, x1), min(y0, y1), max(x0, x1), max(y0, y1)).intersect(media)
+
+
 def _nums(operands) -> list[float]:
     out = []
     for v in operands:

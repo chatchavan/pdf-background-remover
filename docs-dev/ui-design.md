@@ -1,10 +1,10 @@
-# UI design (WP0 mock)
+# UI design
 
 One PDF at a time. Annotations (highlights, notes, ink) are never touched.
 
 ## Window
-- **Toolbar:** Open…, file name, page ◀ n / N ▶, view mode (Side by side / Before / After), zoom − Fit + with percentage, "Show marks".
-- **Before** (left): the original page with a mark on every shape the rules or hand edits remove. Clicking a shape toggles it between remove and keep. When shapes overlap, the click picks the smallest one under the pointer. Dragging pans the view. Hovering shows the shape's outline and a tooltip with its kind, colour, size and whether content is drawn on top.
+- **Toolbar:** Open…, file name, page ◀ n / N ▶, view mode (Side by side / Before / After), zoom − Fit + with percentage.
+- **Before** (left): the original page with a mark on every shape the rules or hand edits remove. Clicking a shape toggles it between remove and keep. When shapes overlap, the click picks the smallest one under the pointer; among shapes of equal size it picks the topmost, because PDFs often paint the same image twice. Dragging pans the view. Hovering shows the shape's outline and a tooltip with its kind, colour, size and whether content is drawn on top.
 - **After** (right): the result. Its zoom and scroll follow Before.
 - **Drop:** drop a PDF anywhere on the window, or on the Dock icon, or press ⌘O.
 
@@ -27,9 +27,11 @@ A hand edit that matches what the rules decide is dropped, so clicking twice res
 - **Colours to remove everywhere:** a list of swatches. "Pick from page" arms a one-shot pick: the next click on a shape adds its fill colour instead of toggling the shape. "Remove colour" takes the selected colour out of the list.
 - **Text:** "Darken light text to black" (on), with a "Lighter than" slider (30–95 %, default 60 %).
 - **Hand edits:** a count for this page and in total, with Reset page and Reset all.
+- **Preview:** the "Show marks" checkbox with the legend of marks under it (moved here from the toolbar after the WP0 review).
 - **Summary + Save copy…:** saves beside the original as `<name> (no background).pdf` and never overwrites the original.
 
-## Mock limitations (replaced in WP1–WP3)
-- Shapes come from PyMuPDF `get_drawings()`. Marks are bounding boxes, and shadings and images are not listed yet.
-- "Content on top" is guessed from text overlap only.
-- The After view is faked: it whitens the pixels that match each removed fill's colour. Text darkening is not shown, and Save writes nothing.
+## Implementation notes
+- Marks follow each shape's real path (clipped to its visible box), not just its bounding box. Images and shadings use their box.
+- Overlays are placed with a flip about the PDF CropBox followed by PyMuPDF's `rotation_matrix`. `page.transformation_matrix` is wrong on rotated pages that have a CropBox offset; `tests/test_ui.py` checks the placement against rendered pixels for all four rotations.
+- The After view re-renders a one-page rewritten PDF on every change. That takes about 0.1 s for a dense newspaper page.
+- ⌘S saves without a dialog, to `<name> (no background).pdf`, and asks before replacing an existing output.

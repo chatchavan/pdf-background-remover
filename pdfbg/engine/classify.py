@@ -14,6 +14,10 @@ INSIDE_FRACTION = 0.7
 # …and, for vector content, when it is clearly smaller than the shape (so
 # a table rule drawn over a cell edge, or a same-size twin, does not count).
 VECTOR_MAX_AREA_RATIO = 0.5
+# An image on an earlier background counts as an illustration (kept) only
+# when it is clearly smaller; a photo filling most of a panel is itself the
+# background of the text on it.
+ILLUSTRATION_MAX_AREA_RATIO = 0.5
 # Text sits "on" a shape when at least this much of it is inside.
 TEXT_ON_SHAPE_FRACTION = 0.5
 GRID = 24
@@ -124,7 +128,7 @@ def _sits_on_background(image: Item, earlier: list[Shape]) -> bool:
     return any(
         s.under_content and not s.near_white and s.kind in ("image", "fill")
         and image.bbox.fraction_inside(s.item.bbox) >= INSIDE_FRACTION
-        and image.bbox.area < s.item.bbox.area
+        and image.bbox.area < ILLUSTRATION_MAX_AREA_RATIO * s.item.bbox.area
         for s in earlier
     )
 
