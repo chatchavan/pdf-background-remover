@@ -1,0 +1,152 @@
+"""A zoomable page image with clickable shape overlays."""
+
+from __future__ import annotations
+
+from enum import Enum
+
+from PySide6.QtCore import QPointF, QRectF, Qt, Signal
+from PySide6.QtGui import QBrush, QColor, QPainter, QPen, QPixmap
+from PySide6.QtWidgets import (
+    QGraphicsPixmapItem,
+    QGraphicsRectItem,
+    QGraphicsScene,
+    QGraphicsView,
+)
+
+ZOOM_STEP = 1.25
+CLICK_SLOP_PX = 4
+
+
+class ShapeState(Enum):
+    KEPT = "kept"
+    REMOVED_BY_RULE = "removed by rule"
+    REMOVED_BY_HAND = "removed by hand"
+    KEPT_BY_HAND = "kept by hand"
+
+
+RED = QColor(220, 40, 40)
+GREEN = QColor(30, 150, 60)
+
+
+class ShapeOverlay(QGraphicsRectItem):
+    def __init__(self, index: int, rect: QRectF, tooltip: str) -> None:
+        super().__init__(rect)
+        self.index = index
+        self.state = ShapeState.KEPT
+        self._hover = False
+        self._outlines = True
+        self.setAcceptHoverEvents(True)
+        self.setToolTip(tooltip)
+        self.setZValue(1)
+        self._restyle()
+
+    def set_state(self, state: ShapeState, show_outlines: bool) -> None:
+        self.state, self._outlines = state, show_outlines
+        self._restyle()
+
+    def hoverEnterEvent(self, event) -> None:  # noqa: N802 - Qt override
+        self._hover = True
+        self._restyle()
+
+    def hoverLeaveEvent(self, event) -> None:  # noqa: N802 - Qt override
+        self._hover = False
+        self._restyle()
+
+    def _restyle(self) -> None:
+        pen = QPen(Qt.PenStyle.NoPen)
+        brush = QBrush(Qt.BrushStyle.NoBrush)
+        visible = self._outlines or self._hover
+        if self.state in (ShapeState.REMOVED_BY_RULE, ShapeState.REMOVED_BY_HAND) and visible:
+            pen = QPen(RED, 1.5, Qt.PenStyle.DashLine if self.state is ShapeState.REMOVED_BY_RULE else Qt.PenStyle.SolidLine)
+            brush = QBrush(QColor(RED.red(), RED.green(), RED.blue(), 40), Qt.BrushStyle.BDiagPattern)
+        elif self.state is ShapeState.KEPT_BY_HAND and visible:
+            pen = QPen(GREEN, 1.5, Qt.PenStyle.DashLine)
+        elif self._hover:
+            pen = QPen(QColor(90, 90, 90), 1, Qt.PenStyle.DotLine)
+        if self._hover:
+            pen.setWidthF(pen.widthF() + 1)
+        pen.setCosmetic(True)
+        self.setPen(pen)
+        self.setBrush(brush)
+
+
+class PageView(QGraphicsView):
+    """Shows one rendered page. Coordinates in the scene are PDF points, so
+    overlays stay put when the page is re-rendered at another resolution."""
+
+    shape_clicked = Signal(int)
+    zoom_changed = Signal(float)
+
+    def __init__(self, interactive: bool) -> None:
+        super().__init__()
+        self.interactive = interactive
+        self.setScene(QGraphicsScene(self))
+        self.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform)
+        self.setRenderHint(QPainter.RenderHint.Antialiasing)
+        self.setDragMode(QGraphicsView.DragMode.ScrollHandDrag)
+        self.setBackgroundBrush(QColor(128, 128, 128, 60))
+        self._pixmap_item = QGraphicsPixmapItem()
+        self._pixmap_item.setTransformationMode(Qt.TransformationMode.SmoothTransformation)
+        self.scene().addItem(self._pixmap_item)
+        self.overlays: list[ShapeOverlay] = []
+        self._press_pos: QPointF | None = None
+        self._zoom = 1.0
+
+    # ---- content -----------------------------------------------------
+
+    def set_page(self, pixmap: QPixmap, page_w: float, page_h: float) -> None:
+        self._pixmap_item.setPixmap(pixmap)
+        self._pixmap_item.setScale(page_w / max(1, pixmap.width()))
+        self.scene().setSceneRect(QRectF(0, 0, page_w, page_h))
+
+    def set_overlays(self, overlays: list[tuple[int, QRectF, str]]) -> None:
+        for item in self.overlays:
+            self.scene().removeItem(item)
+        self.overlays = [ShapeOverlay(i, r, tip) for i, r, tip in overlays]
+        for item in self.overlays:
+            self.scene().addItem(item)
+
+    # ---- zoom --------------------------------------------------------
+
+    def zoom_to_fit(self) -> None:
+        self.fitInView(self.sceneRect(), Qt.AspectRatioMode.KeepAspectRatio)
+        self._zoom = self.transform().m11()
+        self.zoom_changed.emit(self._zoom)
+
+    def set_zoom(self, zoom: float) -> None:
+        self._zoom = max(0.1, min(zoom, 12.0))
+        self.resetTransform()
+        self.scale(self._zoom, self._zoom)
+        self.zoom_changed.emit(self._zoom)
+
+    def zoom_by(self, factor: float) -> None:
+        self.set_zoom(self._zoom * factor)
+
+    @property
+    def zoom(self) -> float:
+        return self._zoom
+
+    # ---- clicks ------------------------------------------------------
+
+    def shape_at(self, scene_pos: QPointF) -> int | None:
+        """The smallest shape under the point: a background is usually the
+        largest, so the smallest one is the most specific choice."""
+        hits = [o for o in self.overlays if o.rect().contains(scene_pos)]
+        if not hits:
+            return None
+        return min(hits, key=lambda o: o.rect().width() * o.rect().height()).index
+
+    def mousePressEvent(self, event) -> None:  # noqa: N802 - Qt override
+        self._press_pos = event.position()
+        super().mousePressEvent(event)
+
+    def mouseReleaseEvent(self, event) -> None:  # noqa: N802 - Qt override
+        super().mouseReleaseEvent(event)
+        if not self.interactive or self._press_pos is None:
+            return
+        moved = (event.position() - self._press_pos).manhattanLength()
+        self._press_pos = None
+        if moved <= CLICK_SLOP_PX and event.button() == Qt.MouseButton.LeftButton:
+            index = self.shape_at(self.mapToScene(event.position().toPoint()))
+            if index is not None:
+                self.shape_clicked.emit(index)
