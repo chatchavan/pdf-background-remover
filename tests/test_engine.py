@@ -10,7 +10,7 @@ from pdfbg.engine.classify import Rules
 from pdfbg.engine.document import Document, output_path
 from tests.helpers import H, W, axial_shading, form, gray_image, make_pdf, pixel, render
 
-SAMPLE = Path(__file__).parent.parent / "sample" / "table with background + annotations.pdf"
+SAMPLE = Path(__file__).parent.parent / "sample" / "shaded table with annotations.pdf"
 
 TEXT = b"BT /F1 24 Tf 60 140 Td (Hello background) Tj ET"
 

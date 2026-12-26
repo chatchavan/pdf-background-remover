@@ -70,7 +70,7 @@ def test_window_open_toggle_pick_and_save(app, tmp_path):
     w._save()
     out = pymupdf.open(output_path(src))[0]
     assert not [d for d in out.get_drawings() if d.get("fill") and d["rect"].width > 300 and "annot" not in str(d)]
-    assert len(list(out.annots())) == 23
+    assert len(list(out.annots())) == len(list(pymupdf.open(SAMPLE)[0].annots())) > 0
     w.close()
 
 

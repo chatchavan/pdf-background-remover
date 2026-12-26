@@ -50,3 +50,7 @@ The engine (`pdfbg/engine/`, pikepdf) reads each page's content stream, includin
 Shared Form XObjects are copied for each place they appear, so other pages stay intact.
 
 With "Clean text in images" on, raster images are read with Apple Vision. Each text line's background colour is sampled, and the line grows into the surrounding area of that colour; flat colour blocks without text are found too. Each pixel is then treated as a blend of background and ink and redrawn on white, and nearby drop shadows are whitened (`pdfbg/raster/`). Details are in `docs-dev/engine-design.md` and `docs-dev/ui-design.md`.
+
+## License
+
+Copyright (C) 2026 Chat Wacharamanotham. Licensed under the [GNU AGPL-3.0](LICENSE), or (at your option) any later version. The app uses [PyMuPDF](https://github.com/pymupdf/PyMuPDF), which is also AGPL-3.0.
